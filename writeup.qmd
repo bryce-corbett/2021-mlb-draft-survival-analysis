@@ -1,0 +1,545 @@
+---
+title: "From Draft Day to the Big Leagues"
+subtitle: "A Survival Analysis of the 2021 MLB Draft Class"
+author: "Bryce Corbett, Scarlet Kwan, Sofia Jachno (Team 9)"
+date: "December 14, 2026"
+format:
+  typst:
+    toc: true
+    number-sections: true
+    fig-width: 6.5
+    fig-height: 4
+    margin:
+      x: 1in
+      y: 1in
+execute:
+  echo: false
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    dev: "png"
+    dev.args:
+      type: "quartz"
+    dpi: 300
+---
+
+```{r}
+#| label: setup
+library(survival)
+library(cmprsk)
+library(knitr)
+
+data_dir <- "../mlb_data"
+
+clean_term <- function(x) {
+  x <- sub("^school_type", "", x)
+  sub("^round_group", "", x)
+}
+
+fmt_p <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+
+cox_tab <- function(fit) {
+  s <- summary(fit)
+  data.frame(Term  = clean_term(rownames(s$conf.int)),
+             HR    = s$conf.int[, 1],
+             Lower = s$conf.int[, 3],
+             Upper = s$conf.int[, 4],
+             p     = s$coefficients[, "Pr(>|z|)"])
+}
+
+crr_tab <- function(fit) {
+  s <- summary(fit)
+  data.frame(Term  = clean_term(rownames(s$conf.int)),
+             HR    = s$conf.int[, 1],
+             Lower = s$conf.int[, 3],
+             Upper = s$conf.int[, 4],
+             p     = s$coef[, "p-value"])
+}
+
+show_tab <- function(d, cap, label = "HR") {
+  out <- data.frame(d$Term,
+                    sprintf("%.2f", d$HR),
+                    sprintf("(%.2f, %.2f)", d$Lower, d$Upper),
+                    fmt_p(d$p))
+  kable(out, col.names = c("", label, "95% CI", "p-value"),
+        caption = cap, row.names = FALSE, align = "lccc")
+}
+
+pick <- function(d, pattern, col) d[grep(pattern, d$Term), col][1]
+f2   <- function(x) sprintf("%.2f", x)
+pct  <- function(x) sprintf("%.0f%%", 100 * x)
+pct1 <- function(x) sprintf("%.1f%%", 100 * x)
+```
+
+```{r}
+#| label: read-data
+mlb_data  <- read.csv(file.path(data_dir, "draft2021_survival_v2.csv"))
+quit_data <- read.csv(file.path(data_dir, "quit_check.csv"))
+
+mlb_data$debut_date      <- as.Date(mlb_data$debut_date)
+quit_data$last_move_date <- as.Date(quit_data$last_move_date)
+
+start_date <- as.Date("2021-07-11")
+end_date   <- as.Date("2026-09-30")
+
+#Creating a status variable
+mlb_data$status <- 0
+mlb_data$status[!is.na(mlb_data$debut_date)] <- 1
+mlb_data$status[mlb_data$id %in% quit_data$id & is.na(mlb_data$debut_date)] <- 2
+
+#Creating event variable
+mlb_data$event <- factor(mlb_data$status, levels = 0:2,
+                         labels = c("playing", "debut", "quit"))
+
+#Creating time variable
+end_follow <- rep(end_date, nrow(mlb_data))
+deb <- mlb_data$status == 1
+qt  <- mlb_data$status == 2
+end_follow[deb] <- mlb_data$debut_date[deb]
+end_follow[qt]  <- quit_data$last_move_date[match(mlb_data$id[qt], quit_data$id)]
+
+mlb_data$time <- as.numeric(end_follow - start_date) / 365.25
+mlb_data$time[mlb_data$time <= 0] <- 1 / 365.25
+
+#Grouping round labels
+early <- c("1", "1C", "CB-A", "2", "CB-B", "3", "4", "4C", "5")
+mid   <- c("6", "7", "8", "9", "10")
+mlb_data$round_group <- factor(
+  ifelse(mlb_data$round_label %in% early, "Rounds 1-5",
+         ifelse(mlb_data$round_label %in% mid, "Rounds 6-10", "Rounds 11-20")),
+  levels = c("Rounds 1-5", "Rounds 6-10", "Rounds 11-20"))
+
+mlb_data$school_type <- factor(mlb_data$school_type)
+
+n_total <- nrow(mlb_data)
+n_debut <- sum(mlb_data$status == 1)
+n_quit  <- sum(mlb_data$status == 2)
+n_cens  <- sum(mlb_data$status == 0)
+```
+
+# Introduction
+
+Every July, MLB teams spend hundreds of millions of dollars on amateur players, yet most of the players they draft never play a single game in the major leagues. For the ones who do make it, the path can take anywhere from a few months to many years. 
+
+Our research question is:
+
+**How long does it take drafted players to reach MLB, and does school type and draft round change the chance of getting there?**
+
+To answer this, we followed every player who signed after the 2021 MLB Draft from draft day through the end of the 2026 season. Splitting these players into three groups made the most sense players who made it to MLB, players still playing in the minors, and players who quit or were released.
+
+
+# Data
+
+## How we collected the data
+
+All of our data come from MLB's free public Stats API (statsapi.mlb.com). We wrote R scripts using the `httr` and `jsonlite` packages and pulled everything into a joined csv. The four things we collected were: 
+
+- **The 2021 draft list:** every pick, with pick number, round, school type, and signing status.
+- **Player profiles:** position, birth date, and MLB debut date.
+- **Season by season records:** every level each player appeared at, from rookie ball up to MLB. We used these to find each player's last active season.
+- **Roster transactions:** releases, retirements, and injured list moves, with dates. Also to help with players quitting.
+
+We combined these into one row per player.
+
+## How we cleaned the data
+
+We removed three groups of players:
+
+1. **Players who did not sign:** Most of them went to college instead and never entered pro baseball.
+2. **Players who were drafted again in a later year (2022-2025):** Chase Burns is the best example. The Padres took him in the 20th round in 2021 out of high school, but he decided to go to college and then was later picked second overall by the Reds in 2024.
+3. **Players who signed but never played a professional game:** Most likely were drafted while injured and never recovered or didn't pass the physical
+
+The hardest part of cleaning was telling apart players who had left baseball from players who were just injured. We checked every player who had stopped appearing in games against their teams roster transactions, this moved 15 players from "left baseball" back to "still playing."
+
+
+## The final data set
+
+The final data set has `r n_total` players. Table 1 shows how they break down by school type and outcome.
+
+```{r}
+#| label: tbl-counts
+tab_school <- table(mlb_data$school_type, mlb_data$event)
+tab_round  <- table(mlb_data$round_group, mlb_data$event)
+counts <- rbind(tab_school, tab_round)
+counts <- cbind(Players = rowSums(counts), counts[, c("debut", "quit", "playing")])
+kable(counts,
+      col.names = c("Players", "Debuted", "Left baseball", "Still playing"),
+      caption = "Players by school type and draft round group, with outcomes.",
+      align = "cccc")
+```
+
+Most of the class came from four year colleges. The junior college group is small, and the "Other" group has only `r sum(mlb_data$school_type == "Other")` players. These are players whose school did not fit the three main types, or whose school our script could not read correctly.
+
+# Study Features
+
+## Event, time origin, and time scale
+
+The event of interest is a player's MLB debut. The time origin is draft day, July 11, 2021, which is the same for everyone in the class. Time is measured in years since the draft, and follow up ends on September 30, 2026, a little over five years later. Of the `r n_total` players, `r n_debut` debuted during the study.
+
+## Right censoring
+
+`r n_cens` players had not debuted by September 30, 2026 but were still in an MLB organization. We don't know if or when they will debut, only that it hasn't happened yet, so they are right censored at the end of the study. Players who spent 2026 on the injured list are also treated as censored, because they could still reach MLB after they recover.
+
+## Is censoring non informative?
+
+Non informative censoring is reasonable here, since almost all censoring comes from the study ending on September 30, 2026, a date that is the same for every player and has nothing to do with how good he is. Players who left baseball would be informative if censored, since they are the least likely to ever debut, so we treat them as a competing event instead.
+
+## Leaving baseball as a competing event
+
+`r n_quit` players left professional baseball without debuting. Once a player is released or retires, he can no longer reach MLB, so leaving is a competing event rather than censoring. Treating these players as censored would assume they still have a normal chance of debuting, which overstates the probability of reaching MLB. To deal with this, we use CIF's and Gray's test in the descriptive analysis, and we fit a Fine-Gray model alongside our Cox model.
+
+# Descriptive Analysis
+
+## Overall curves
+
+```{r}
+#| label: overall-fits
+cif <- survfit(Surv(time, event) ~ 1, data = mlb_data)
+km_bad <- survfit(Surv(time, status == 1) ~ 1, data = mlb_data)
+
+cif5 <- summary(cif, times = 5)$pstate
+cif_debut5 <- cif5[, cif$states == "debut"]
+cif_quit5  <- cif5[, cif$states == "quit"]
+km_bad5    <- 1 - summary(km_bad, times = 5)$surv
+```
+
+Figure 1 shows the cumulative incidence of debuting and of leaving baseball over time. Debuts start to show up about two years after the draft, which makes sense, since even top picks usually need a couple of seasons in the minors before reaching the majors. Five years after the draft, about `r pct(cif_debut5)` of the class had debuted and about `r pct(cif_quit5)` had left baseball. In other words, a 2021 draftee was more likely to leave baseball than to have debuted in the majors five years later.
+
+```{r}
+#| label: fig-cif
+#| fig-cap: "Cumulative incidence of MLB debut and of leaving baseball for the 2021 draft class."
+plot(cif, col = c(1, 2), lwd = 2, xlab = "Years since 2021 MLB Draft",
+     ylab = "Cumulative probability")
+legend("topleft", c("MLB debut", "Left baseball"), col = c(1, 2),
+       lwd = 2, bty = "n")
+```
+
+Figure 2 shows why the competing event matters. The blue curve is 1 minus the Kaplan-Meier estimate, which treats players who left baseball as censored. It says about `r pct(km_bad5)` of players debuted within five years. The correct cumulative incidence is only about `r pct(cif_debut5)`. Kaplan-Meier assumes the players who left would have debuted at the same rate as everyone else, and that is clearly not true, since players who leave baseball will not debut.
+
+```{r}
+#| label: fig-km-vs-cif
+#| fig-cap: "1 - Kaplan-Meier (treating players who left as censored) compared with the cumulative incidence of MLB debut."
+plot(km_bad, fun = "event", conf.int = FALSE, mark.time = FALSE, lwd = 2,
+     col = 4, xlab = "Years since 2021 MLB Draft",
+     ylab = "Probability of MLB debut")
+lines(cif$time, cif$pstate[, cif$states == "debut"], type = "s",
+      col = 1, lwd = 2)
+legend("topleft", c("1 - Kaplan-Meier (incorrect)", "Cumulative incidence"),
+       col = c(4, 1), lwd = 2, bty = "n")
+```
+
+## Median time to debut
+
+```{r}
+#| label: quantiles
+km_school <- survfit(Surv(time, status == 1) ~ school_type, data = mlb_data)
+q10 <- quantile(km_bad, probs = 0.10)
+```
+
+We could not estimate the median time to MLB debut, because a median requires at least half of the players to debut, and only `r n_debut` of `r n_total` players (`r pct(n_debut / n_total)`) did by the end of follow up. This was true overall and within every school type and round group, which reflects a basic fact about baseball, most drafted players never make it.
+
+Instead, we looked at how long it took for 10% of the class to debut which is about `r f2(q10$quantile)` years (95% CI: `r f2(q10$lower)` to `r f2(q10$upper)`).
+
+## Log-rank test by school type
+
+```{r}
+#| label: logrank
+lr_school <- survdiff(Surv(time, status == 1) ~ school_type, data = mlb_data)
+lr_p <- 1 - pchisq(lr_school$chisq, length(lr_school$n) - 1)
+lr_round <- survdiff(Surv(time, status == 1) ~ round_group, data = mlb_data)
+lr_round_p <- 1 - pchisq(lr_round$chisq, length(lr_round$n) - 1)
+```
+
+```{r}
+#| label: tbl-logrank
+lr_tab <- data.frame(Group = sub(".*=", "", names(lr_school$n)),
+                     Players = as.numeric(lr_school$n),
+                     Observed = lr_school$obs,
+                     Expected = round(lr_school$exp, 2))
+kable(lr_tab, caption = "Observed and expected debuts by school type (log-rank test).",
+      row.names = FALSE, align = "lccc")
+```
+
+The log-rank test compares the debut rate across school types. Junior college players debuted less often than expected, while four year college players debuted slightly more often than expected. Overall, though, the differences were not statistically significant ($\chi^2$ = `r f2(lr_school$chisq)`, df = `r length(lr_school$n) - 1`, p = `r fmt_p(lr_p)`). For comparison, the log-rank test by draft round group was highly significant (p = `r fmt_p(lr_round_p)`).
+
+## Cumulative incidence by group
+
+```{r}
+#| label: gray
+gray_school <- cuminc(mlb_data$time, mlb_data$status,
+                      group = mlb_data$school_type, cencode = 0)
+gray_round  <- cuminc(mlb_data$time, mlb_data$status,
+                      group = mlb_data$round_group, cencode = 0)
+
+plot_cif_group <- function(ci, cause = 1) {
+  keys <- names(ci)[grepl(paste0(" ", cause, "$"), names(ci))]
+  ymax <- max(sapply(keys, function(k) max(ci[[k]]$est)))
+  plot(NA, xlim = c(0, 5.3), ylim = c(0, ymax * 1.15),
+       xlab = "Years since 2021 MLB Draft",
+       ylab = "Cumulative incidence of debut")
+  for (i in seq_along(keys)) {
+    lines(ci[[keys[i]]]$time, ci[[keys[i]]]$est, type = "s",
+          col = i, lwd = 2, lty = i)
+  }
+  legend("topleft", sub(paste0(" ", cause, "$"), "", keys),
+         col = seq_along(keys), lwd = 2, lty = seq_along(keys), bty = "n")
+}
+```
+
+Since the log-rank test treats players who left as censored, we also used cumulative incidence and Gray's test (Figure 3), which showed no significant difference in debuts by school type (p = `r fmt_p(gray_school$Tests["1", "pv"])`) but a significant difference in who left baseball (p = `r fmt_p(gray_school$Tests["2", "pv"])`).
+
+```{r}
+#| label: fig-cif-school
+#| fig-cap: "Cumulative incidence of MLB debut by school type."
+plot_cif_group(gray_school)
+```
+
+Draft round tells a much clearer story (Figure 4). Players taken in rounds 1-5 have the highest chance of debuting, and each later group does worse than the one before it. Gray's test for debut by round group was highly significant (p = `r fmt_p(gray_round$Tests["1", "pv"])`).
+
+```{r}
+#| label: fig-cif-round
+#| fig-cap: "Cumulative incidence of MLB debut by draft round group."
+plot_cif_group(gray_round)
+```
+
+# Cox Proportional Hazards Model
+
+## Choosing covariates
+
+Our main covariate is school type (high school, junior college, four year college, or other). We also include draft round, since where a player is picked reflects how highly teams rated him, and high school and college players tend to go in different rounds.
+
+In the Cox models, players who left baseball are censored at the point they leave, so the hazard ratios describe how quickly players debut while they're still in the game. Whether a player ever debuts is a different question, and we use the Fine-Gray model to answer it.
+
+## Unadjusted hazard ratios
+
+```{r}
+#| label: cox-fits
+fit_school_unadj <- coxph(Surv(time, status == 1) ~ school_type, data = mlb_data)
+fit_round_unadj  <- coxph(Surv(time, status == 1) ~ round_group, data = mlb_data)
+fit_adj <- coxph(Surv(time, status == 1) ~ school_type + round_group, data = mlb_data)
+
+t_school_unadj <- cox_tab(fit_school_unadj)
+t_round_unadj  <- cox_tab(fit_round_unadj)
+t_adj          <- cox_tab(fit_adj)
+```
+
+```{r}
+#| label: tbl-cox-unadj
+show_tab(rbind(t_school_unadj, t_round_unadj),
+         "Unadjusted hazard ratios for MLB debut. Baselines: 4-year college and rounds 1-5.")
+```
+
+On their own, school types don't differ much (Table 3). High school players have a hazard ratio of `r f2(pick(t_school_unadj, "High", "HR"))`, a `r pct(1 - pick(t_school_unadj, "High", "HR"))` lower debut rate than four year college players, but the confidence interval easily includes 1. Junior college players have a `r pct(1 - pick(t_school_unadj, "Junior", "HR"))` lower debut rate (HR = `r f2(pick(t_school_unadj, "Junior", "HR"))`, p = `r fmt_p(pick(t_school_unadj, "Junior", "p"))`), which is borderline. Draft round, on the other hand, matters a lot. Compared to rounds 1-5, players from rounds 6-10 have a `r pct(1 - pick(t_round_unadj, "6-10", "HR"))` lower debut rate and players from rounds 11-20 have a `r pct(1 - pick(t_round_unadj, "11-20", "HR"))` lower debut rate, and both are clearly significant.
+
+## Adjusted hazard ratios
+
+```{r}
+#| label: tbl-cox-adj
+show_tab(t_adj, "Adjusted hazard ratios for MLB debut from the multivariable Cox model.")
+```
+
+Once school type and round are in the same model, the results change for high school players (Table 4). Holding draft round constant, high school players have a `r pct(1 - pick(t_adj, "High", "HR"))` lower debut rate than four year college players (HR = `r f2(pick(t_adj, "High", "HR"))`, 95% CI: `r f2(pick(t_adj, "High", "Lower"))` to `r f2(pick(t_adj, "High", "Upper"))`, p = `r fmt_p(pick(t_adj, "High", "p"))`), which is now significant. The junior college (HR = `r f2(pick(t_adj, "Junior", "HR"))`) and "Other" estimates are still not significant, and the "Other" confidence interval is extremely wide because so few players are in that group.
+
+The round effects barely move after adjusting for school type, players from rounds 6-10 have a `r pct(1 - pick(t_adj, "6-10", "HR"))` lower debut rate and players from rounds 11-20 have a `r pct(1 - pick(t_adj, "11-20", "HR"))` lower debut rate than players from rounds 1-5.
+
+## Why the high school estimate changes
+
+The high school hazard ratio drops from `r f2(pick(t_school_unadj, "High", "HR"))` unadjusted to `r f2(pick(t_adj, "High", "HR"))` adjusted, because high school players tend to be picked in earlier rounds, where debut rates are much higher. Once we compare players taken in the same round group, college players reach MLB faster than high school players.
+
+# Fine-Gray Model
+
+```{r}
+#| label: fine-gray
+X_school <- model.matrix(~ school_type, data = mlb_data)[, -1, drop = FALSE]
+X_both   <- model.matrix(~ school_type + round_group, data = mlb_data)[, -1]
+
+fg_unadj <- crr(mlb_data$time, mlb_data$status, X_school,
+                failcode = 1, cencode = 0)
+fg_adj   <- crr(mlb_data$time, mlb_data$status, X_both,
+                failcode = 1, cencode = 0)
+
+t_fg_unadj <- crr_tab(fg_unadj)
+t_fg_adj   <- crr_tab(fg_adj)
+```
+
+The Fine-Gray model estimates the chance that any drafted player ever debuts, keeping players who left baseball in the risk set so its results match the cumulative incidence curves.
+
+```{r}
+#| label: tbl-fg
+show_tab(rbind(t_fg_unadj, t_fg_adj[!grepl("Rounds", t_fg_adj$Term), ],
+               t_fg_adj[grepl("Rounds", t_fg_adj$Term), ]),
+         "Fine-Gray subdistribution hazard ratios (SHR) for MLB debut. The first three rows are unadjusted; the rest come from the adjusted model with school type and round group.",
+         label = "SHR")
+```
+
+The Fine-Gray results tell the same story as the Cox model (Table 5). Unadjusted, high school players look the same as four year college players (SHR = `r f2(pick(t_fg_unadj, "High", "HR"))`). After adjusting for round, high school players have a lower chance of ever debuting (SHR = `r f2(pick(t_fg_adj, "High", "HR"))`, p = `r fmt_p(pick(t_fg_adj, "High", "p"))`). Draft round has a large effect in both models. Players from rounds 11-20 have about a `r pct(1 - pick(t_fg_adj, "11-20", "HR"))` lower SHR than players from rounds 1-5. Since both models agree, we are fairly confident that the high school result isn't just a product of how we handled players who left.
+
+# Diagnostics and Remedies
+
+## Proportional hazards
+
+```{r}
+#| label: ph
+ph_test <- cox.zph(fit_adj)
+ph_tab  <- ph_test$table
+```
+
+```{r}
+#| label: tbl-ph
+kable(data.frame(Term = c("School type", "Round group", "Global"),
+                 Chisq = sprintf("%.2f", ph_tab[, "chisq"]),
+                 df = ph_tab[, "df"],
+                 p = fmt_p(ph_tab[, "p"])),
+      col.names = c("", "Chi-square", "df", "p-value"),
+      caption = "Schoenfeld residual tests of proportional hazards (cox.zph).",
+      row.names = FALSE, align = "lccc")
+```
+
+We checked the proportional hazards assumption with `cox.zph()` (Table 6). Round group is fine (p = `r fmt_p(ph_tab["round_group", "p"])`), but school type fails (p = `r fmt_p(ph_tab["school_type", "p"])`), and so does the global test.
+
+```{r}
+#| label: fig-lml
+#| fig-cap: "Log-minus-log plots by draft round group (left) and school type (right)."
+#| fig-height: 3.6
+km_round <- survfit(Surv(time, status == 1) ~ round_group, data = mlb_data)
+par(mfrow = c(1, 2), mar = c(4, 4, 2, 1))
+plot(km_round, fun = "cloglog", col = 1:3, lwd = 2, main = "By round group",
+     xlab = "Years (log scale)", ylab = "log(-log S(t))")
+legend("topleft", levels(mlb_data$round_group), col = 1:3, lwd = 2,
+       bty = "n", cex = 0.8)
+plot(km_school, fun = "cloglog", col = 1:4, lwd = 2, main = "By school type",
+     xlab = "Years (log scale)", ylab = "log(-log S(t))")
+legend("topleft", levels(mlb_data$school_type), col = 1:4, lwd = 2,
+       bty = "n", cex = 0.8)
+par(mfrow = c(1, 1))
+```
+
+The log-minus-log plots in Figure 5 agree, the round group lines are roughly parallel, but the school type lines cross. One likely reason is that high school players are younger when drafted and need more time in the minors, so their debuts come later even when their eventual chances are similar. That makes the hazard ratio change over time, which the proportional hazards assumption doesn't allow.
+
+## Remedy: stratifying by school type
+
+```{r}
+#| label: strat
+fit_strat <- coxph(Surv(time, status == 1) ~ round_group + strata(school_type),
+                   data = mlb_data)
+t_strat <- cox_tab(fit_strat)
+ph_strat <- cox.zph(fit_strat)$table
+```
+
+To fix the violation, we stratified the model by school type. This lets each school type have its own baseline hazard, so we no longer assume their hazards are proportional.
+
+```{r}
+#| label: tbl-strat
+show_tab(t_strat, "Hazard ratios for round group from the Cox model stratified by school type.")
+```
+
+The round group estimates hardly change (Table 7). Players from rounds 6-10 have HR = `r f2(pick(t_strat, "6-10", "HR"))` and players from rounds 11-20 have HR = `r f2(pick(t_strat, "11-20", "HR"))`, compared to `r f2(pick(t_adj, "6-10", "HR"))` and `r f2(pick(t_adj, "11-20", "HR"))` before. Rechecking proportional hazards on the stratified model gives p = `r fmt_p(ph_strat[nrow(ph_strat), "p"])` for the global test, so the assumption is no longer clearly violated, though it is close to the 0.05 line.
+
+Since stratifying removes the hazard ratio for school type, we still report school type results from the unstratified model, reading them as an average effect over follow up.
+
+## Linearity
+
+We did not check linearity with martingale residuals, because both covariates in our final model are categorical. The linearity assumption only applies to continuous covariates, where the model assumes each one unit increase changes the log hazard by the same amount. With categorical covariates, each group gets its own coefficient, so there is no straight line shape to check.
+
+## Influential observations
+
+```{r}
+#| label: dfbeta
+dfb <- residuals(fit_adj, type = "dfbeta")
+colnames(dfb) <- clean_term(names(coef(fit_adj)))
+max_dfb <- apply(abs(dfb), 2, max)
+
+influence_score <- apply(abs(dfb), 1, max)
+top5 <- order(influence_score, decreasing = TRUE)[1:5]
+
+fit_without_top5 <- coxph(Surv(time, status == 1) ~ school_type + round_group,
+                          data = mlb_data[-top5, ])
+t_wo <- cox_tab(fit_without_top5)
+```
+
+We used dfbeta residuals to see how much each player moves each coefficient. Table 8 shows the largest absolute dfbeta for each term. The round group coefficients are stable, while the junior college and "Other" coefficients are much more sensitive. That makes sense, since those are the smallest groups.
+
+```{r}
+#| label: tbl-dfbeta
+kable(data.frame(Term = names(max_dfb), Max = sprintf("%.4f", max_dfb)),
+      col.names = c("", "Largest |dfbeta|"),
+      caption = "Largest absolute dfbeta for each coefficient.",
+      row.names = FALSE, align = "lc")
+```
+
+The five most influential players were `r paste(mlb_data$name[top5], collapse = ", ")`. All five come from the junior college or "Other" groups. To see how much they matter, we refit the model without them (Table 9).
+
+```{r}
+#| label: tbl-without
+kable(data.frame(Term = t_adj$Term,
+                 With = sprintf("%.3f", t_adj$HR),
+                 Without = sprintf("%.3f", t_wo$HR[match(t_adj$Term, t_wo$Term)])),
+      col.names = c("", "HR (all players)", "HR (without top 5)"),
+      caption = "Adjusted hazard ratios with and without the five most influential players.",
+      row.names = FALSE, align = "lcc")
+```
+
+The round group and high school estimates stay about the same. The junior college and "Other" estimates change a lot, because removing these players leaves very few debuts in those groups. This tells us the main findings about round and high school players are solid, but we shouldn't lean on the junior college or "Other" estimates.
+
+## Outliers
+
+```{r}
+#| label: deviance
+dev_res <- residuals(fit_adj, type = "deviance")
+n_big   <- sum(abs(dev_res) > 2)
+top5_dev <- order(abs(dev_res), decreasing = TRUE)[1:5]
+```
+
+```{r}
+#| label: tbl-deviance
+kable(data.frame(Player = mlb_data$name[top5_dev],
+                 School = mlb_data$school_type[top5_dev],
+                 Round = mlb_data$round_group[top5_dev],
+                 Years = sprintf("%.2f", mlb_data$time[top5_dev]),
+                 Residual = sprintf("%.2f", dev_res[top5_dev])),
+      col.names = c("Player", "School type", "Round group",
+                    "Years to debut", "Deviance residual"),
+      caption = "Players with the largest deviance residuals.",
+      row.names = FALSE, align = "lcccc")
+```
+
+`r n_big` players had deviance residuals larger than 2 in absolute value, and Table 10 lists the five largest. These players debuted much faster than the model expected, and most came from four year colleges and reached MLB in under two years (Bryan Woo, a Cal Poly alum, is one of them). They aren't data errors, just players who moved through the minors unusually fast, so we kept them in the analysis.
+
+# Differences from Our Presentation
+
+```{r}
+#| label: cb-check
+n_cb <- sum(mlb_data$round_label %in% c("CB-A", "CB-B"))
+```
+
+While writing this report, we found a mistake in our presentation slides. Our slide code missed `r n_cb` competitive balance picks labeled "CB-A" and "CB-B," placing them in rounds 11-20 instead of rounds 1-5. Fixing this changed some hazard ratios slightly, but not our conclusions. The numbers in this report are the correct ones.
+- **Round grouping:** Our slide code missed `r n_cb` competitive balance picks labeled "CB-A" and "CB-B," placing them in rounds 11-20 instead of rounds 1-5. Fixing this changed some hazard ratios slightly, but not our conclusions.
+
+# Conclusions
+
+Draft round is by far the strongest predictor of reaching MLB. In every analysis we ran (log-rank, cumulative incidence, Cox, and Fine-Gray), players taken in later rounds were much less likely to debut, and this held up after adjusting for school type and after stratifying.
+
+School type on its own does not make a significant difference in who debuts. But that result is misleading, because high school players tend to be drafted earlier. Once we compare players drafted in the same round group, high school players are significantly less likely to debut than four year college players, in both the Cox model (HR = `r f2(pick(t_adj, "High", "HR"))`) and the Fine-Gray model (SHR = `r f2(pick(t_fg_adj, "High", "HR"))`). School type does matter for who leaves baseball, according to Gray's test.
+
+Finally, how we treat players who leave baseball matters a lot. Treating them as censored would suggest that about `r pct(km_bad5)` of the class debuted within five years, when the real number is closer to `r pct(cif_debut5)`.
+
+# Limitations
+
+- **One draft class:** We only studied 2021, so the results may not hold for other years. The 2021 draft was also only 20 rounds and came right after the shortened 2020 season, which may have made it unusual.
+- **Short follow up:** We only have about five years of follow up. Some players, especially high schoolers, will still debut after 2026. This could make high school players look worse than they really are.
+- **Small groups:** The junior college and "Other" groups are small, so their estimates are unstable and their confidence intervals are wide.
+- **Unclear quit dates:** It isn't always clear when a player has left baseball. An injured player can look retired, and some players head to independent or foreign leagues without a formal release. We checked transactions to reduce this problem, but some errors likely remain.
+- **Non proportional hazards for school type:** The school type effect likely changes over time, so its hazard ratio is only an average. A time varying coefficient could help to capture this.
+- **No talent measures:** We didn't include stats, scouting grades, or signing bonus in the model.
+
+{{< pagebreak >}}
+
+# Appendix: Code {.unnumbered}
+
+```{r}
+#| label: appendix
+#| ref.label: !expr knitr::all_labels()
+#| echo: true
+#| eval: false
+```
