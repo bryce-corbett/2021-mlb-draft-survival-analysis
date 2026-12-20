@@ -19,8 +19,6 @@ execute:
 knitr:
   opts_chunk:
     dev: "png"
-    dev.args:
-      type: "quartz"
     dpi: 300
 ---
 
@@ -30,8 +28,7 @@ library(survival)
 library(cmprsk)
 library(knitr)
 
-data_dir <- "../mlb_data"
-
+data_dir <- "data"
 clean_term <- function(x) {
   x <- sub("^school_type", "", x)
   sub("^round_group", "", x)
@@ -126,7 +123,7 @@ Our research question is:
 
 **How long does it take drafted players to reach MLB, and does school type and draft round change the chance of getting there?**
 
-To answer this, we followed every player who signed after the 2021 MLB Draft from draft day through the end of the 2026 season. Splitting these players into three groups made the most sense players who made it to MLB, players still playing in the minors, and players who quit or were released.
+To answer this, we followed every player who signed after the 2021 MLB Draft from draft day through the end of the 2026 season. Splitting these players into three groups made the most sense: players who made it to MLB, players still playing in the minors, and players who quit or were released.
 
 
 # Data
@@ -514,7 +511,6 @@ n_cb <- sum(mlb_data$round_label %in% c("CB-A", "CB-B"))
 ```
 
 While writing this report, we found a mistake in our presentation slides. Our slide code missed `r n_cb` competitive balance picks labeled "CB-A" and "CB-B," placing them in rounds 11-20 instead of rounds 1-5. Fixing this changed some hazard ratios slightly, but not our conclusions. The numbers in this report are the correct ones.
-- **Round grouping:** Our slide code missed `r n_cb` competitive balance picks labeled "CB-A" and "CB-B," placing them in rounds 11-20 instead of rounds 1-5. Fixing this changed some hazard ratios slightly, but not our conclusions.
 
 # Conclusions
 
